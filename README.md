@@ -2,6 +2,8 @@
 
 Compress PDF files to a specified maximum file size while retaining as much image quality as possible.
 
+PDF processing runs locally using PyMuPDF and Ghostscript.
+
 ## Installation
 
 Requires Python 3.10 or later.
@@ -52,3 +54,9 @@ from compress_pdf import compress_pdf
 path = compress_pdf("document.pdf", "compressed.pdf", max_size_mb=5)
 print(path)
 ```
+
+## License
+
+The original source code of this project is licensed under the MIT License. See [LICENSE](LICENSE) for the full text.
+
+The separately installed dependencies [PyMuPDF](https://github.com/pymupdf/PyMuPDF) and [Ghostscript](https://ghostscript.com/) are available under AGPL or commercial licenses from Artifex Software. Their respective license terms continue to apply. Distribution or network deployment of a combined application using the AGPL versions may require compliance with AGPL source-code and licensing obligations. See [Artifex licensing](https://artifex.com/licensing).

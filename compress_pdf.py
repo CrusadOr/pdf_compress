@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Compress a PDF to a specified maximum file size."""
 
 import argparse
