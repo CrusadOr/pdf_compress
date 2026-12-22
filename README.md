@@ -1,45 +1,50 @@
-# PDF Compress
+﻿# PDF Compress
 
-Скрипт сжимает PDF до заданного максимального размера.
+Compress PDF files to a specified maximum file size while retaining as much image quality as possible.
 
-## Установка
+## Installation
 
-Требуется Python 3.10 или новее.
+Requires Python 3.10 or later.
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-Для сжатия изображений установите [Ghostscript](https://ghostscript.com/releases/gsdnld.html). На Windows скрипт автоматически ищет `gswin64c.exe` и `gswin32c.exe` в `PATH` и стандартной папке установки, а также поддерживает Ghostscript из TeX Live (`rungs`). На Linux и macOS используется `gs`.
+Install [Ghostscript](https://ghostscript.com/releases/gsdnld.html) for image compression. On Windows, the script automatically detects `gswin64c.exe`, `gswin32c.exe`, and the Ghostscript bundled with TeX Live (`rungs`). On Linux and macOS, it uses `gs`.
 
-## Использование
+## Usage
 
 ```powershell
 python compress_pdf.py "document.pdf" 5
 ```
 
-Результат сохранится как `document_compressed.pdf` рядом с исходным файлом. Лимит `5` означает 5 000 000 байт. Допускаются дробные значения, например `2.5`.
+The result is saved as `document_compressed.pdf` alongside the input. A limit of `5` means 5,000,000 bytes. Fractional limits such as `2.5` are supported.
 
-Чтобы указать имя результата и диапазон разрешений изображений:
+Specify an output filename and optionally constrain the fallback image resolution.
 
 ```powershell
 python compress_pdf.py "document.pdf" 5 -o "compressed.pdf" --min-dpi 72 --max-dpi 300
 ```
 
-Если Ghostscript установлен в нестандартную папку, укажите путь к его исполняемому файлу с помощью `--ghostscript`.
+- `--min-dpi` sets the minimum fallback resolution (default: 72 DPI).
+- `--max-dpi` sets the maximum fallback downsampling resolution. By default, the script derives it from the original images. Native-resolution JPEG compression is always attempted first.
+- `--ghostscript` specifies the Ghostscript executable if it is installed in a custom location.
 
-## Алгоритм
+## Compression algorithm
 
-1. Если исходный файл уже укладывается в лимит, скопировать его.
-2. Оптимизировать структуру PDF с PyMuPDF без потери качества.
-3. При необходимости постепенно снижать разрешение изображений с Ghostscript, проверяя фактический размер файла. Уточнить подходящее разрешение бинарным поиском. Для монохромных изображений используется удвоенное разрешение. Если этого недостаточно, дополнительно попробовать JPEG-перекодирование цветных и серых изображений.
-4. Проверить количество страниц и размер результата перед сохранением. При успехе сохраняется вариант с наибольшим подходящим разрешением среди проверенных.
+1. Copy the original PDF if it already fits within the limit.
+2. Apply lossless PDF structure optimization using PyMuPDF.
+3. Try JPEG compression at the original image resolution, keeping full chroma resolution. Adapt Ghostscript's JPEG QFactor using binary search to find the highest tested quality that fits.
+4. If JPEG compression alone is insufficient, gradually reduce image resolution and refine the highest usable DPI. Then optimize JPEG quality again at that resolution. Monochrome images use twice the selected DPI.
+5. Verify the resulting PDF's page count and exact byte size before saving it.
 
-Исходный PDF сохраняется. Существующий выходной файл заменяется только после успешной проверки нового результата. Если достигнуть лимита в выбранном диапазоне DPI не удаётся, скрипт сообщает об ошибке и минимальном полученном размере. При необходимости можно снизить `--min-dpi`, например до 50.
+Each compression attempt uses the same source PDF to avoid accumulated recompression losses. File size depends on document content, and the search prioritizes image resolution followed by JPEG quality. The output may be smaller than the limit if the maximum tested quality already fits.
 
-При сжатии изображений Ghostscript может ухудшить их качество. Текст и векторные элементы обычно остаются векторными. PDF со сложными интерактивными элементами и цифровыми подписями следует дополнительно проверить после обработки.
+The original PDF is preserved. An existing output file is replaced only after successful validation. If no tested combination meets the size limit, the script reports the smallest result and exits with an error. For very strict limits, a lower `--min-dpi`, such as 50, may help.
 
-## Использование из Python
+Lossy image compression can reduce visual quality. Text and vector elements generally remain vector-based. Documents with complex interactive elements or digital signatures should be checked after compression.
+
+## Python API
 
 ```python
 from compress_pdf import compress_pdf

@@ -2,6 +2,7 @@
 
 import argparse
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -60,8 +61,18 @@ def find_ghostscript(executable: str | None = None) -> str:
 
 
 def compress_images(
-    executable: str, source: Path, target: Path, dpi: int, *, force_jpeg: bool
+    executable: str, source: Path, target: Path, dpi: int | None, quantization: int
 ) -> int:
+    # Ghostscript QFactor: smaller values retain more detail. Use full chroma
+    # resolution so that colored text and small details remain sharp.
+    image_dict = (
+        f"<< /QFactor {quantization / 100:.2f} /Blend 1 "
+        "/HSamples [1 1 1 1] /VSamples [1 1 1 1] >>"
+    )
+    settings = (
+        f"<< /ColorImageDict {image_dict} /GrayImageDict {image_dict} >> "
+        "setdistillerparams"
+    )
     command = [
         executable,
         "-sDEVICE=pdfwrite",
@@ -72,85 +83,106 @@ def compress_images(
         "-dQUIET",
         "-dPDFSTOPONERROR",
         "-dAutoRotatePages=/None",
-        "-dDownsampleColorImages=true",
-        "-dColorImageDownsampleType=/Bicubic",
-        "-dColorImageDownsampleThreshold=1.0",
-        f"-dColorImageResolution={dpi}",
-        "-dDownsampleGrayImages=true",
-        "-dGrayImageDownsampleType=/Bicubic",
-        "-dGrayImageDownsampleThreshold=1.0",
-        f"-dGrayImageResolution={dpi}",
-        "-dDownsampleMonoImages=true",
-        "-dMonoImageDownsampleThreshold=1.0",
-        f"-dMonoImageResolution={2 * dpi}",
+        "-dAutoFilterColorImages=false",
+        "-dAutoFilterGrayImages=false",
+        "-dColorImageFilter=/DCTEncode",
+        "-dGrayImageFilter=/DCTEncode",
+        "-dPassThroughJPEGImages=false",
+        "-dPassThroughJPXImages=false",
     ]
-    if force_jpeg:
-        command.extend([
-            "-dAutoFilterColorImages=false",
-            "-dAutoFilterGrayImages=false",
-            "-dColorImageFilter=/DCTEncode",
-            "-dGrayImageFilter=/DCTEncode",
-            "-dPassThroughJPEGImages=false",
-            "-dPassThroughJPXImages=false",
-        ])
-    command.extend([
-        f"-sOutputFile={target}",
-        "-f",
-        str(source),
-    ])
+    for kind in ("Color", "Gray", "Mono"):
+        command.append(f"-dDownsample{kind}Images={str(dpi is not None).lower()}")
+        if dpi is not None:
+            resolution = 2 * dpi if kind == "Mono" else dpi
+            command.extend([
+                f"-d{kind}ImageResolution={resolution}",
+                f"-d{kind}ImageDownsampleThreshold=1.0",
+            ])
+            if kind != "Mono":
+                command.append(f"-d{kind}ImageDownsampleType=/Bicubic")
+    command.extend([f"-sOutputFile={target}", "-c", settings, "-f", str(source)])
     result = subprocess.run(command, capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
         details = (result.stderr + "\n" + result.stdout).strip()
-        raise RuntimeError(f"Ghostscript failed at {dpi} DPI:\n{details}")
+        raise RuntimeError(f"Ghostscript failed:\n{details}")
     size = target.stat().st_size
-    logger.info("%d DPI: %.3f MB", dpi, size / MB)
+    resolution_label = "Original resolution" if dpi is None else f"{dpi} DPI"
+    logger.info("%s, JPEG QFactor %.2f: %.3f MB", resolution_label, quantization / 100, size / MB)
     return size
 
 
-def search_resolution(
-    executable: str,
-    source: Path,
-    best: Path,
-    limit: int,
-    min_dpi: int,
-    max_dpi: int,
-    *,
-    force_jpeg: bool,
-) -> tuple[int | None, int]:
+def search_compression(
+    executable: str, source: Path, best: Path, limit: int, min_dpi: int, max_dpi: int | None
+) -> tuple[bool, int]:
     trial = best.with_name("trial.pdf")
     smallest = source.stat().st_size
 
-    # Probe decreasing resolutions, then refine the first successful interval.
-    # PDF size is only approximately monotonic in image resolution.
-    step = max(1, (max_dpi - min_dpi + 3) // 4)
-    resolutions = list(range(max_dpi, min_dpi, -step)) + [min_dpi]
-    upper = max_dpi
-    selected = None
-    for dpi in resolutions:
-        size = compress_images(executable, source, trial, dpi, force_jpeg=force_jpeg)
+    def attempt(dpi: int | None, quantization: int) -> bool:
+        nonlocal smallest
+        size = compress_images(executable, source, trial, dpi, quantization)
         smallest = min(smallest, size)
         if size <= limit:
             trial.replace(best)
-            selected = dpi
-            break
-        upper = dpi - 1
+            return True
+        return False
 
-    if selected is None:
-        return None, smallest
+    # Preserve native resolution whenever JPEG compression alone is sufficient.
+    # QFactor runs from 0.01 (highest quality) to 1.00 (stronger compression).
+    selected_dpi = None
+    if attempt(None, 1):
+        selected_quality = 1
+    elif attempt(None, 100):
+        selected_quality = 100
+    else:
+        # Only downsample once JPEG compression at native resolution is exhausted.
+        if max_dpi is None:
+            import pymupdf
 
-    lower = selected + 1
-    while lower <= upper:
-        dpi = (lower + upper) // 2
-        size = compress_images(executable, source, trial, dpi, force_jpeg=force_jpeg)
-        smallest = min(smallest, size)
-        if size <= limit:
-            trial.replace(best)
-            selected = dpi
-            lower = dpi + 1
-        else:
+            max_dpi = min_dpi
+            with pymupdf.open(source) as document:
+                for page in document:
+                    for image in page.get_image_info():
+                        a, b, c, d, _, _ = image["transform"]
+                        width = math.hypot(a, b)
+                        height = math.hypot(c, d)
+                        if width > 0 and height > 0:
+                            dpi = max(image["width"] / width, image["height"] / height) * 72
+                            max_dpi = max(max_dpi, math.ceil(dpi))
+        step = max(1, (max_dpi - min_dpi + 3) // 4)
+        resolutions = list(range(max_dpi, min_dpi, -step)) + [min_dpi]
+        upper = max_dpi
+        for dpi in resolutions:
+            if attempt(dpi, 100):
+                selected_dpi = dpi
+                break
             upper = dpi - 1
+        if selected_dpi is None:
+            return False, smallest
 
-    return selected, smallest
+        lower = selected_dpi + 1
+        while lower <= upper:
+            dpi = (lower + upper) // 2
+            if attempt(dpi, 100):
+                selected_dpi = dpi
+                lower = dpi + 1
+            else:
+                upper = dpi - 1
+        selected_quality = 100
+
+    # Refine the JPEG quality at the selected resolution. Keep only candidates
+    # that actually meet the byte limit, since file sizes are approximate.
+    lower, upper = 1, selected_quality - 1
+    while lower <= upper:
+        quantization = (lower + upper) // 2
+        if attempt(selected_dpi, quantization):
+            selected_quality = quantization
+            upper = quantization - 1
+        else:
+            lower = quantization + 1
+
+    resolution_label = "original resolution" if selected_dpi is None else f"{selected_dpi} DPI"
+    logger.info("Selected: %s, JPEG QFactor %.2f", resolution_label, selected_quality / 100)
+    return True, smallest
 
 
 def compress_pdf(
@@ -159,12 +191,12 @@ def compress_pdf(
     max_size_mb: float | Decimal,
     *,
     min_dpi: int = 72,
-    max_dpi: int = 300,
+    max_dpi: int | None = None,
     ghostscript: str | None = None,
 ) -> Path:
     """Return the output path on success, or raise if the size limit cannot be met."""
     limit = size_limit_bytes(max_size_mb)
-    if not 1 <= min_dpi <= max_dpi:
+    if min_dpi < 1 or (max_dpi is not None and max_dpi < min_dpi):
         raise ValueError("DPI must satisfy 1 <= min_dpi <= max_dpi.")
 
     source = Path(input_path).resolve(strict=True)
@@ -204,23 +236,15 @@ def compress_pdf(
             best.replace(optimized)
             # Every attempt starts from the same PDF to avoid accumulating image loss.
             base = optimized if optimized.stat().st_size < original_size else source
-            selected, smallest = search_resolution(
-                executable, base, best, limit, min_dpi, max_dpi, force_jpeg=False
+            success, smallest = search_compression(
+                executable, base, best, limit, min_dpi, max_dpi
             )
-            if selected is None:
-                logger.info("Trying stronger JPEG compression for color and grayscale images.")
-                selected, jpeg_smallest = search_resolution(
-                    executable, base, best, limit, min_dpi, max_dpi, force_jpeg=True
-                )
-                smallest = min(smallest, jpeg_smallest)
-            if selected is None:
+            if not success:
                 raise RuntimeError(
-                    f"Cannot meet the limit with the tested resolutions "
-                    f"({min_dpi}-{max_dpi} DPI). Smallest result: {smallest} bytes. "
+                    f"Cannot meet the limit with the tested JPEG qualities and resolutions "
+                    f"(minimum {min_dpi} DPI). Smallest result: {smallest} bytes. "
                     "Try a lower --min-dpi or a larger size limit."
                 )
-
-            logger.info("Selected resolution: %d DPI (%d DPI monochrome)", selected, 2 * selected)
 
         # Publish only a readable PDF with all pages and a verified byte count.
         with pymupdf.open(best) as result:
@@ -240,7 +264,7 @@ def main() -> int:
     parser.add_argument("max_size_mb", type=Decimal, help="Maximum size in MB (1 MB = 1,000,000 bytes)")
     parser.add_argument("-o", "--output", type=Path, help="Output PDF (default: INPUT_compressed.pdf)")
     parser.add_argument("--min-dpi", type=int, default=72, help="Minimum image resolution (default: 72)")
-    parser.add_argument("--max-dpi", type=int, default=300, help="Maximum image resolution (default: 300)")
+    parser.add_argument("--max-dpi", type=int, help="Maximum fallback downsampling resolution (default: derived from original images)")
     parser.add_argument("--ghostscript", help="Path to the Ghostscript executable")
     args = parser.parse_args()
     output = args.output or args.input.with_name(f"{args.input.stem}_compressed.pdf")
